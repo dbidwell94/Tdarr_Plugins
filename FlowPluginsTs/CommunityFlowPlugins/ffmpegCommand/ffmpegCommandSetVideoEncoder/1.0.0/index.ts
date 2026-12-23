@@ -85,7 +85,7 @@ const details = (): IpluginDetails => ({
       },
       tooltip:
         'FFmpeg preset. Auto-converts for GPU encoders: NVENC uses p1-p7,'
-        + ' AMF uses quality/balanced/speed, QSV uses CPU names directly.'
+        + ' AMF uses quality/balanced/speed, QSV uses CPU names (superfast/ultrafast become veryfast).'
         + ' Ignored for VAAPI/rkmpp/videotoolbox.',
     },
     {
@@ -96,10 +96,10 @@ const details = (): IpluginDetails => ({
       inputUI: {
         type: 'switch',
       },
-      tooltip: 'Specify whether to set crf (or qp for GPU encoding)',
+      tooltip: 'Specify whether to set crf (or qp for GPU encoding, global_quality for QSV)',
     },
     {
-      label: 'Enable QSV global_quality (instead of qp)',
+      label: 'Use separate QSV global_quality value',
       name: 'qsvGlobalQuality',
       type: 'boolean',
       defaultValue: 'false',
@@ -122,7 +122,8 @@ const details = (): IpluginDetails => ({
         },
       },
       tooltip:
-        'For QSV encoders, use -global_quality instead of -qp for quality-based rate control',
+        'QSV encoders always use -global_quality because they have no -qp option.'
+        + ' Enable to use the QSV Global Quality value below instead of the FFmpeg Quality value',
     },
     {
       label: 'FFmpeg Quality',
@@ -147,7 +148,7 @@ const details = (): IpluginDetails => ({
           ],
         },
       },
-      tooltip: 'Specify ffmpeg quality crf (or qp for GPU encoding)',
+      tooltip: 'Specify ffmpeg quality crf (or qp for GPU encoding, global_quality for QSV)',
     },
     {
       label: 'QSV Global Quality',
@@ -182,7 +183,7 @@ const details = (): IpluginDetails => ({
         },
       },
       tooltip:
-        'When using QSV encoders with global_quality, this sets the global_quality value instead of qp',
+        'The global_quality value for QSV encoders. Lower is higher quality',
     },
     {
       label: 'QSV Look Ahead',
@@ -207,7 +208,9 @@ const details = (): IpluginDetails => ({
           ],
         },
       },
-      tooltip: 'Enable QSV look_ahead by setting this to 1',
+      tooltip:
+        'Enable QSV look ahead. H264 uses -look_ahead 1. HEVC and AV1 have no look_ahead option and only use'
+        + ' the look ahead depth',
     },
     {
       label: 'QSV Extended Bitrate Control',
@@ -273,7 +276,8 @@ const details = (): IpluginDetails => ({
         },
       },
       tooltip:
-        'Set QSV look_ahead_depth when look_ahead and extbrc are enabled',
+        'Set QSV look_ahead_depth when look_ahead and extbrc are enabled.'
+        + ' For HEVC and AV1, FFmpeg only applies this in bitrate modes (-b:v), not with global_quality',
     },
     {
       label: 'Hardware Encoding',
@@ -364,12 +368,18 @@ const plugin = async (args: IpluginInputArgs): Promise<IpluginOutputArgs> => {
           args,
         });
 
+        const isQsv = encoderProperties.encoder.includes('qsv');
+
         stream.outputArgs.push('-c:{outputIndex}', encoderProperties.encoder);
 
         if (ffmpegQualityEnabled) {
           if (encoderProperties.isGpu) {
-            if (encoderProperties.encoder.includes('qsv') && qsvGlobalQuality) {
-              stream.outputArgs.push('-global_quality', qsvGlobalQualityValue);
+            if (isQsv) {
+              // QSV encoders have no -qp option. FFmpeg ignores it and falls back to a fixed default QP.
+              stream.outputArgs.push(
+                '-global_quality',
+                qsvGlobalQuality ? qsvGlobalQualityValue : ffmpegQuality,
+              );
             } else {
               stream.outputArgs.push('-qp', ffmpegQuality);
             }
@@ -378,19 +388,31 @@ const plugin = async (args: IpluginInputArgs): Promise<IpluginOutputArgs> => {
           }
         }
 
-        if (encoderProperties.encoder.includes('qsv')) {
+        if (isQsv) {
           if (qsvExtBrc) {
             stream.outputArgs.push('-extbrc', '1');
           }
 
           if (qsvLookAhead) {
-            stream.outputArgs.push('-look_ahead', '1');
+            const isH264Qsv = encoderProperties.encoder === 'h264_qsv';
+
+            // Only h264_qsv has a look_ahead option, hevc_qsv and av1_qsv just use look_ahead_depth
+            if (isH264Qsv) {
+              stream.outputArgs.push('-look_ahead', '1');
+            }
 
             if (qsvExtBrc && qsvLookAheadDepth > 0) {
               stream.outputArgs.push(
                 '-look_ahead_depth',
                 String(qsvLookAheadDepth),
               );
+
+              if (!isH264Qsv && ffmpegQualityEnabled) {
+                args.jobLog(
+                  `${encoderProperties.encoder} ignores look_ahead_depth when global_quality is set.`
+                  + ' Disable FFmpeg Quality and set a bitrate to use look ahead',
+                );
+              }
             }
           }
         }
@@ -426,8 +448,11 @@ const plugin = async (args: IpluginInputArgs): Promise<IpluginOutputArgs> => {
                   ultrafast: 'speed',
                 };
                 presetToUse = amfPresetMap[ffmpegPreset] || 'balanced';
-              } else if (encoderProperties.encoder.includes('qsv')) {
-                // QSV: Uses CPU-style preset names directly
+              } else if (isQsv) {
+                // QSV: Uses CPU-style preset names, but veryfast is the fastest it accepts
+                if (ffmpegPreset === 'superfast' || ffmpegPreset === 'ultrafast') {
+                  presetToUse = 'veryfast';
+                }
               } else {
                 // VAAPI, rkmpp, videotoolbox: -preset not supported
                 presetToUse = null;
